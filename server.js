@@ -55,6 +55,12 @@
  *         (/v1/chat/completions, /v1/messages, /v1/responses) so clients
  *         that only speak one API shape can still generate images
  *       * image models are merged into GET /v1/models
+ *   - Secondary upstream routing: a request whose client key equals the
+ *     sentinel (ZRO_ROUTE_KEY, default "zromoonmath") is routed to the zro
+ *     provider (ZRO_BASE_URL, default https://zro.moonmath.ai/v1) with the
+ *     real ZRO_API_KEY swapped in — the sentinel is never forwarded. CORS
+ *     (preflight + allow-origin) is supplied by the proxy on every response,
+ *     which is what makes CORS-less upstreams usable from browser clients.
  *
  * Env:
  *   PORT, HOST, NIM_BASE_URL, DEFAULT_MODEL, MAX_RETRIES,
@@ -65,7 +71,8 @@
  *   PROXY_TOKEN (door auth for public deployments), RATE_LIMIT_RPM,
  *   MODEL_RPM + CONCURRENCY_LIMIT (provider pacing gate — queued, not
  *   rejected; GATE_WINDOW_MS tunes the slot lifetime), TRUST_PROXY,
- *   NIM_IMAGE_BASE_URL, NIM_IMAGE_MODELS, NIM_IMAGE_MODEL, IMAGE_TIMEOUT_MS
+ *   NIM_IMAGE_BASE_URL, NIM_IMAGE_MODELS, NIM_IMAGE_MODEL, IMAGE_TIMEOUT_MS,
+ *   ZRO_API_KEY, ZRO_BASE_URL, ZRO_ROUTE_KEY (secondary upstream)
  *
  * Production (public deployment):
  *   Set PROXY_TOKEN so only your clients can use the proxy; set
@@ -120,6 +127,17 @@ const CONFIG = {
     .split(',').map((s) => s.trim()).filter(Boolean),
   imageDefaultModel: (process.env.NIM_IMAGE_MODEL || '').trim(),
   imageTimeoutMs: envInt('IMAGE_TIMEOUT_MS', 300_000), // image models are slow (30-120s+)
+  // Secondary upstream: a request whose client key equals `routeKey` is sent
+  // here instead of NVIDIA NIM. The client key is only a routing signal — it
+  // is swapped for `apiKey` (ZRO_API_KEY) and never forwarded upstream.
+  // This provider has no CORS of its own; the proxy supplies CORS on every
+  // response (preflight + allow-origin), which is the point of routing it.
+  zro: {
+    routeKey: (process.env.ZRO_ROUTE_KEY || 'zromoonmath').trim(),
+    baseUrl: (process.env.ZRO_BASE_URL || 'https://zro.moonmath.ai/v1')
+      .trim().replace(/\/+$/, ''),
+    apiKey: (process.env.ZRO_API_KEY || '').trim(),
+  },
   envApiKey: [process.env.NVIDIA_API_KEY, process.env.NIM_API_KEY,
     process.env.NVIDIA_NIM_API_KEY, process.env.NIM_TOKEN].find(Boolean) || '',
 };
@@ -407,6 +425,20 @@ function resolveApiKey(req, url, body) {
     if (found) return found;
   }
   return CONFIG.envApiKey;
+}
+
+/**
+ * Always reads the client-supplied key (body > query > header > Authorization),
+ * even when IGNORE_CLIENT_AUTH=1. Used ONLY to detect routing signals like the
+ * zro sentinel key — never for authentication (resolveApiKey owns that).
+ */
+function clientApiKey(req, url, body) {
+  const fromBody = body && firstString(body.api_key, body.apiKey, body.nim_api_key);
+  const fromQuery = firstString(url.searchParams.get('api_key'), url.searchParams.get('apiKey'), url.searchParams.get('nim_api_key'));
+  const fromHeader = firstString(req.headers['x-api-key'], req.headers['x-nvidia-api-key'], req.headers['nvidia-api-key']);
+  const auth = String(req.headers.authorization || '');
+  const fromAuth = /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '').trim() : '';
+  return firstString(fromBody, fromQuery, fromHeader, fromAuth);
 }
 
 function sanitizeBody(body) {
@@ -1357,9 +1389,9 @@ function backoffDelay(attempt, retryAfter) {
   return base + Math.floor(Math.random() * 250);
 }
 
-function buildUpstreamPath(path, url) {
+function buildUpstreamPath(path, url, base = CONFIG.baseUrl) {
   let p = path;
-  const baseEndsWithV1 = /\/v1$/.test(CONFIG.baseUrl);
+  const baseEndsWithV1 = /\/v1$/.test(base);
   if (baseEndsWithV1 && p.startsWith('/v1/')) p = p.slice(3);
   if (!baseEndsWithV1 && !p.startsWith('/v1/')) p = '/v1' + p;
   const params = new URLSearchParams(url.searchParams);
@@ -1590,7 +1622,8 @@ function makeMeta(body, rid) {
 async function handleChatCompletions(req, res, url, body, ctx) {
   const stream = body.stream === true;
   const meta = makeMeta(body, ctx.rid);
-  const upstreamUrl = CONFIG.baseUrl + buildUpstreamPath('/v1/chat/completions', url);
+  const base = ctx.upstreamBase || CONFIG.baseUrl;
+  const upstreamUrl = base + buildUpstreamPath('/v1/chat/completions', url, base);
   const headers = upstreamHeaders(ctx.apiKey, ctx.rid, req.headers, stream);
   const initBase = {
     method: 'POST',
@@ -1750,7 +1783,8 @@ async function handlePassthrough(req, res, url, path, ctx, bodyText) {
   const stream = bodyText ? (() => {
     try { return JSON.parse(bodyText).stream === true; } catch { return false; }
   })() : false;
-  const upstreamUrl = CONFIG.baseUrl + buildUpstreamPath(path, url);
+  const pbase = (ctx && ctx.upstreamBase) || CONFIG.baseUrl;
+  const upstreamUrl = pbase + buildUpstreamPath(path, url, pbase);
   const headers = upstreamHeaders(ctx.apiKey, ctx.rid, req.headers, stream);
   if (bodyText) headers['content-length'] = Buffer.byteLength(bodyText);
 
@@ -2546,6 +2580,7 @@ async function handler(req, res) {
           '/v1/models', '/v1/images/generations', '/v1/genai/{publisher}/{model}',
           '/v1/messages', '/v1/responses', '/health'],
         upstream: CONFIG.baseUrl,
+        altUpstream: CONFIG.zro.apiKey ? CONFIG.zro.baseUrl : null,
         defaultModel: CONFIG.defaultModel || null,
         keySource: CONFIG.envApiKey ? 'env-or-request' : 'request-only',
       }, corsHeaders);
@@ -2595,6 +2630,27 @@ async function handler(req, res) {
         'authentication_error', 'missing_api_key', rid);
     }
 
+    // --- secondary upstream routing -------------------------------------
+    // A client key equal to zro.routeKey (default "zromoonmath") selects the
+    // zro provider instead of NVIDIA NIM. The sentinel is a routing signal
+    // only: it is swapped for ZRO_API_KEY and never forwarded upstream.
+    // CORS is the proxy's job on every path, so browser clients get correct
+    // preflight + allow-origin headers regardless of the upstream.
+    const clientKey = clientApiKey(req, url, body);
+    const routed = !!clientKey && clientKey === CONFIG.zro.routeKey;
+    if (routed && !CONFIG.zro.apiKey) {
+      return sendError(res, 500,
+        'Routing key received but ZRO_API_KEY is not set on the proxy.',
+        'proxy_error', 'alt_upstream_not_configured', rid);
+    }
+    const upstreamKey = routed ? CONFIG.zro.apiKey : apiKey;
+    const upstreamBase = routed ? CONFIG.zro.baseUrl : null;
+    // image endpoints only exist on NVIDIA — keep the NVIDIA key for them
+    const imageKey = routed ? (CONFIG.envApiKey || apiKey) : apiKey;
+    if (routed) {
+      log('info', 'routing to secondary upstream', { rid, path, upstream: upstreamBase });
+    }
+
     if (wantsChat) {
       logRequestBody('incoming', body, { rid, path });
       if (url.searchParams.get('stream') === 'true') body.stream = true;
@@ -2609,7 +2665,7 @@ async function handler(req, res) {
       if (isImageModel(model)) {
         // Image models requested through the chat API: generate the image and
         // answer in chat-completion shape (no NVIDIA chat endpoint involved).
-        const ctx = { rid, apiKey, started };
+        const ctx = { rid, apiKey: imageKey, started };
         await handleImageViaChatCompletions(req, res, body, ctx);
         return;
       }
@@ -2617,20 +2673,20 @@ async function handler(req, res) {
       body = translateThinkingEffort(body);
       body = stripUnsupportedReasoningParams(body);
 
-      const ctx = { rid, apiKey, started };
+      const ctx = { rid, apiKey: upstreamKey, started, upstreamBase };
       await handleChatCompletions(req, res, url, body, ctx);
       return;
     }
 
     if (wantsImageGen) {
-      const ctx = { rid, apiKey, started };
+      const ctx = { rid, apiKey: imageKey, started };
       await handleImageGenerations(req, res, url, body, ctx);
       return;
     }
 
     if (wantsGenai) {
       if (body) body = sanitizeBody(body);
-      const ctx = { rid, apiKey, started };
+      const ctx = { rid, apiKey: imageKey, started };
       await handleImageGenaiPassthrough(req, res, url, path, ctx,
         body ? JSON.stringify(body) : (raw || undefined));
       return;
@@ -2652,7 +2708,7 @@ async function handler(req, res) {
           'invalid_request_error', 'unsupported_endpoint', rid);
       }
       body.model = model;
-      const ctx = { rid, apiKey, started };
+      const ctx = { rid, apiKey: imageKey, started };
       await handleImageViaMessages(req, res, body, ctx);
       return;
     }
@@ -2663,7 +2719,7 @@ async function handler(req, res) {
       const model = resolveModel(req, url, body);
       if (model && isImageModel(model)) {
         body.model = model;
-        const ctx = { rid, apiKey, started };
+        const ctx = { rid, apiKey: imageKey, started };
         await handleImageViaResponses(req, res, body, ctx);
         return;
       }
@@ -2671,7 +2727,7 @@ async function handler(req, res) {
 
     // passthrough: strip proxy-only fields from body, forward query minus secrets
     if (body) body = sanitizeBody(body);
-    const ctx = { rid, apiKey, started };
+    const ctx = { rid, apiKey: upstreamKey, started, upstreamBase };
     await handlePassthrough(req, res, url, path, ctx, body ? JSON.stringify(body) : (raw || undefined));
   } catch (err) {
     const status = err instanceof HttpError ? err.status : 500;
@@ -2730,6 +2786,7 @@ function startServer() {
       url: `http://${CONFIG.host === '0.0.0.0' ? 'localhost' : CONFIG.host}:${CONFIG.port}`,
       upstream: CONFIG.baseUrl,
       imageUpstream: CONFIG.imageBaseUrl,
+      altUpstream: CONFIG.zro.apiKey ? CONFIG.zro.baseUrl : 'off',
       key: maskKey(CONFIG.envApiKey),
       model: CONFIG.defaultModel || '(per-request)',
       doorAuth: CONFIG.proxyToken ? 'PROXY_TOKEN' : 'open',
@@ -2777,5 +2834,6 @@ module.exports = {
   imagePromptFrom,
   runImageGeneration,
   mergeImageModelsIntoList,
+  clientApiKey,
 };
 
